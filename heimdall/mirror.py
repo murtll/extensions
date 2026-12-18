@@ -34,6 +34,7 @@ import argparse
 import collections
 import io
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -282,10 +283,20 @@ def retarget(line: str, config: Mapping[str, Any]) -> str:
     return f"{target_root(config)}/{nested}:{tag}@{digest}"
 
 
-def signature_tag(reference: str) -> str:
-    """cosign signature tag for a `<repo>:<tag>@sha256:<hex>` reference."""
-    repository, _, digest = _split_ref(reference)
-    return f"{repository}:sha256-{digest.split(':', 1)[1]}.sig"
+COSIGN_ISSUER = "https://token.actions.githubusercontent.com"
+DEFAULT_COSIGN_IDENTITY_RE = (
+    r"^https://github\.com/[^/]+/extensions/\.github/workflows/heimdall-mirror\.yaml@.*$"
+)
+
+
+def cosign_issuer() -> str:
+    """OIDC issuer the mirror signatures must come from."""
+    return os.environ.get("COSIGN_VERIFY_ISSUER") or COSIGN_ISSUER
+
+
+def cosign_identity_regexp() -> str:
+    """Workflow identity allowed to have signed the mirrored images."""
+    return os.environ.get("COSIGN_VERIFY_IDENTITY_RE") or DEFAULT_COSIGN_IDENTITY_RE
 
 
 # ------------------------------------------------------------------- catalogue
@@ -320,35 +331,107 @@ def parse_image_digests(text: str) -> list[str]:
     return lines
 
 
-DESCRIPTION_KEY_RE = re.compile(r'^"((?:[^"\\]|\\.)*)":\s*$')
-DESCRIPTION_PLAIN_KEY_RE = re.compile(r"^(\S[^:]*):\s*$")
-DESCRIPTION_FIELD_RE = re.compile(r"^\s+(author|description):\s*(.*)$")
+DESCRIPTION_QUOTED_KEY_RE = re.compile(r'^"((?:[^"\\]|\\.)*)":\s*$')
+DESCRIPTION_PLAIN_KEY_RE = re.compile(r"^(\S.*):\s*$")
+DESCRIPTION_FIELD_RE = re.compile(r"^(\s+)(author|description):\s*(.*)$")
+BLOCK_HEADER_RE = re.compile(r"^([|>])([+-]?)([1-9]?)([+-]?)$")
+
+
+def _block_header(value: str) -> tuple[str, str, int | None] | None:
+    """Split a YAML block scalar header (`|`, `|-`, `>2+`, ...) into style, chomping and indent."""
+    stripped = value.strip()
+    match = BLOCK_HEADER_RE.fullmatch(stripped)
+    if not match:
+        return None
+    style, chomp, indent, trailing_chomp = match.groups()
+    if chomp and trailing_chomp:
+        return None
+    chomp = chomp or trailing_chomp
+    return style, chomp, int(indent) if indent else None
+
+
+def _read_block(
+    lines: Sequence[str], start: int, field_indent: int, header: tuple[str, str, int | None]
+) -> tuple[str, int]:
+    """Read a YAML block scalar body that follows a field on line `start`."""
+    style, chomp, explicit_indent = header
+    collected: list[str] = []
+    index = start
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            collected.append("")
+            index += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= field_indent:
+            break
+        collected.append(line)
+        index += 1
+    while collected and not collected[-1].strip():
+        collected.pop()
+    widths = [len(line) - len(line.lstrip(" ")) for line in collected if line.strip()]
+    cut = field_indent + explicit_indent if explicit_indent else (min(widths) if widths else 0)
+    body = [line[cut:] if len(line) >= cut else line.lstrip(" ") for line in collected]
+    if style == "|":
+        text = "\n".join(body)
+    else:
+        folded: list[str] = []
+        for line in body:
+            folded.append("\n" if not line.strip() else line + " ")
+        text = "".join(folded).rstrip(" ")
+    if not text.strip():
+        return "", index
+    if chomp == "-":
+        return text.rstrip("\n"), index
+    if chomp == "+":
+        return text, index
+    return text.rstrip("\n") + "\n", index
 
 
 def parse_descriptions(text: str) -> dict[str, dict[str, str]]:
-    """Parse descriptions.yaml into {reference: {author, description}}."""
+    """Parse descriptions.yaml as `yq` writes it into {reference: {author, description}}.
+
+    Keys are plain scalars that themselves contain colons
+    (`ghcr.io/siderolabs/amd-ucode:20260519@sha256:<hex>:`), and values may be
+    block scalars (`|`, `|-`, `>`, ...) carrying multi-line descriptions.
+    """
+    lines = text.splitlines()
     entries: dict[str, dict[str, str]] = {}
     current: str | None = None
-    for number, raw in enumerate(text.splitlines(), start=1):
-        if not raw.strip() or raw.lstrip().startswith("#"):
+    index = 0
+    while index < len(lines):
+        raw = lines[index]
+        number = index + 1
+        if not raw.strip() or raw.startswith("#"):
+            index += 1
             continue
-        quoted = DESCRIPTION_KEY_RE.match(raw)
+        if raw[:1].isspace():
+            field = DESCRIPTION_FIELD_RE.match(raw)
+            if field is None or current is None:
+                raise MirrorError(f"descriptions.yaml line {number}: unsupported content {raw!r}")
+            indent = len(field.group(1))
+            value = field.group(3)
+            header = _block_header(value)
+            if header is None:
+                entries[current][field.group(2)] = unquote_scalar(value)
+                index += 1
+                continue
+            block, index = _read_block(lines, index + 1, indent, header)
+            entries[current][field.group(2)] = block
+            continue
+        quoted = DESCRIPTION_QUOTED_KEY_RE.match(raw)
         if quoted:
-            current = json.loads('"' + quoted.group(1) + '"')
-            _split_ref(current)
-            entries[current] = {"author": "", "description": ""}
-            continue
-        plain = DESCRIPTION_PLAIN_KEY_RE.match(raw)
-        if plain and ": " not in raw:
-            current = unquote_scalar(plain.group(1))
-            _split_ref(current)
-            entries[current] = {"author": "", "description": ""}
-            continue
-        field = DESCRIPTION_FIELD_RE.match(raw)
-        if field and current is not None:
-            entries[current][field.group(1)] = unquote_scalar(field.group(2))
-            continue
-        raise MirrorError(f"descriptions.yaml line {number}: unsupported content {raw!r}")
+            key = json.loads('"' + quoted.group(1) + '"')
+        else:
+            plain = DESCRIPTION_PLAIN_KEY_RE.match(raw)
+            if plain is None:
+                raise MirrorError(f"descriptions.yaml line {number}: unsupported content {raw!r}")
+            key = unquote_scalar(plain.group(1))
+        _split_ref(key)
+        current = key
+        entries[key] = {"author": "", "description": ""}
+        index += 1
     if not entries:
         raise MirrorError("descriptions.yaml lists no images")
     return entries
@@ -499,8 +582,23 @@ class Tools:
         _run_checked([self.cosign, "sign", "--yes", reference])
 
     def signed(self, reference: str) -> bool:
-        """Report whether a cosign signature manifest already exists."""
-        return self.digest(signature_tag(reference)) is not None
+        """Report whether the mirror workflow already signed this reference.
+
+        cosign v2/v3 store signatures as registry referrers, not as the legacy
+        `<repo>:sha256-<hex>.sig` tag, so the only reliable probe is a verify.
+        """
+        completed = _run(
+            [
+                self.cosign,
+                "verify",
+                reference,
+                "--certificate-oidc-issuer",
+                cosign_issuer(),
+                "--certificate-identity-regexp",
+                cosign_identity_regexp(),
+            ]
+        )
+        return completed.returncode == 0
 
     def has_kernel_modules(self, reference: str) -> bool:
         """Stream the image and report whether it ships kernel modules."""

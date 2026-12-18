@@ -8,10 +8,13 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import pathlib
+import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 import mirror
 
@@ -27,13 +30,18 @@ NFS_UTILS = f"ghcr.io/siderolabs/nfs-utils:v0.1.1@{digest('c')}"
 UPSTREAM_TAG = "v1.15.0-beta.1"
 CATALOGUE_REF = f"ghcr.io/siderolabs/extensions:{UPSTREAM_TAG}"
 
-UPSTREAM_DESCRIPTIONS = f'''"{AMD_UCODE}":
+# exactly what `yq` writes from the upstream Makefile: plain keys that contain
+# colons and a literal block scalar for a multi-line description
+UPSTREAM_DESCRIPTIONS = f'''{AMD_UCODE}:
   author: Sidero Labs
-  description: AMD CPU microcode updates
-"{ISCSI_TOOLS}":
+  description: |
+    AMD CPU microcode updates.
+    Split across two lines.
+{ISCSI_TOOLS}:
   author: Sidero Labs
   description: "iSCSI tools: initiator and target"
 '''
+AMD_UCODE_DESCRIPTION = "AMD CPU microcode updates.\nSplit across two lines.\n"
 
 
 def make_catalogue(description_yaml: str, *references: str) -> dict[str, bytes]:
@@ -175,6 +183,7 @@ class ConfigTest(TempDirTest):
             {
                 "v1.15.0-heimdall.1": "v1.15.0-beta.1",
                 "v1.15.0-heimdall.2": "v1.15.0-beta.1",
+                "v1.15.0-edge.20261215": "v1.15.0-beta.1",
             },
         )
         self.assertEqual(mirror.catalogue_ref(config, UPSTREAM_TAG), CATALOGUE_REF)
@@ -262,12 +271,6 @@ class ReferenceTest(unittest.TestCase):
         with self.assertRaises(mirror.MirrorError):
             mirror.retarget(f"ghcr.io/someone/iscsi-tools:v0.2.0@{digest('b')}", config)
 
-    def test_signature_tag(self):
-        self.assertEqual(
-            mirror.signature_tag(ISCSI_TOOLS),
-            f"ghcr.io/siderolabs/iscsi-tools:sha256-{'b' * 64}.sig",
-        )
-
     def test_parse_image_digests_rejects_malformed_lines(self):
         with self.assertRaises(mirror.MirrorError):
             mirror.parse_image_digests("ghcr.io/siderolabs/amd-ucode:v1.15.0\n")
@@ -290,11 +293,40 @@ class DescriptionsTest(unittest.TestCase):
         reparsed = mirror.parse_descriptions(text)
         self.assertEqual(reparsed[ISCSI_TOOLS]["description"], "iSCSI tools: initiator and target")
 
+    def test_parse_unquoted_yq_keys_and_literal_blocks(self):
+        entries = mirror.parse_descriptions(UPSTREAM_DESCRIPTIONS)
+        self.assertEqual(list(entries), [AMD_UCODE, ISCSI_TOOLS])
+        self.assertEqual(entries[AMD_UCODE]["author"], "Sidero Labs")
+        self.assertEqual(entries[AMD_UCODE]["description"], AMD_UCODE_DESCRIPTION)
+        self.assertEqual(entries[ISCSI_TOOLS]["description"], "iSCSI tools: initiator and target")
+
+    def test_parse_block_scalar_chomping_and_folding(self):
+        text = (
+            f"{AMD_UCODE}:\n"
+            "  author: Sidero Labs\n"
+            "  description: |-\n"
+            "    stripped trailing newline\n"
+            f"{ISCSI_TOOLS}:\n"
+            "  author: Sidero Labs\n"
+            "  description: >-\n"
+            "    folded into\n"
+            "    one line\n"
+        )
+        entries = mirror.parse_descriptions(text)
+        self.assertEqual(entries[AMD_UCODE]["description"], "stripped trailing newline")
+        self.assertEqual(entries[ISCSI_TOOLS]["description"], "folded into one line")
+
+    def test_yq_format_round_trips_through_the_emitter(self):
+        entries = mirror.parse_descriptions(UPSTREAM_DESCRIPTIONS)
+        rendered = mirror.format_descriptions(list(entries.items()))
+        self.assertEqual(mirror.parse_descriptions(rendered), entries)
+        mirror.verify_catalogue([AMD_UCODE, ISCSI_TOOLS], rendered)
+
     def test_parse_rejects_unknown_content(self):
         with self.assertRaises(mirror.MirrorError):
-            mirror.parse_descriptions(
-                f'"{AMD_UCODE}":\n  author: |\n    multi\n    line\n'
-            )
+            mirror.parse_descriptions(f"{AMD_UCODE}:\n  owner: Sidero Labs\n")
+        with self.assertRaises(mirror.MirrorError):
+            mirror.parse_descriptions(f"{AMD_UCODE}:\n  author: {{a: b}}\n")
 
     def test_verify_catalogue_detects_key_drift(self):
         text = mirror.format_descriptions([(AMD_UCODE, {"author": "a", "description": "d"})])
@@ -339,6 +371,7 @@ class SyncTest(TempDirTest):
         )
         descriptions = mirror.parse_descriptions((out / mirror.DESCRIPTIONS).read_text(encoding="utf-8"))
         self.assertEqual(list(descriptions), references)
+        self.assertEqual(descriptions[references[0]]["description"], AMD_UCODE_DESCRIPTION)
         self.assertEqual(descriptions[references[1]]["description"], "iSCSI tools: initiator and target")
 
         state = json.loads((self.tmp / "state" / f"{UPSTREAM_TAG}.json").read_text(encoding="utf-8"))
@@ -818,6 +851,43 @@ class DiscoverTest(TempDirTest):
             )
         self.assertEqual(exit_code, 0)
         self.assertEqual(stdout.getvalue().strip(), "v1.15.0-beta.0")
+
+
+class CosignVerifyTest(unittest.TestCase):
+    REFERENCE = f"ghcr.io/murtll/iscsi-tools:v0.2.0@{digest('b')}"
+
+    def probe(self, returncode, environment=None):
+        calls = []
+
+        def fake_run(argv):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, returncode, b"", b"")
+
+        with mock.patch.object(mirror, "_run", fake_run), mock.patch.dict(os.environ, dict(environment or {})):
+            if not environment:
+                os.environ.pop("COSIGN_VERIFY_IDENTITY_RE", None)
+            signed = mirror.Tools().signed(self.REFERENCE)
+        self.assertEqual(len(calls), 1)
+        return signed, calls[0]
+
+    def test_probes_with_cosign_verify_and_workflow_identity(self):
+        signed, argv = self.probe(0)
+        self.assertTrue(signed)
+        self.assertEqual(argv[:3], ["cosign", "verify", self.REFERENCE])
+        self.assertIn("--certificate-oidc-issuer", argv)
+        self.assertIn("https://token.actions.githubusercontent.com", argv)
+        self.assertIn("--certificate-identity-regexp", argv)
+        self.assertTrue(any("heimdall-mirror" in argument for argument in argv))
+
+    def test_unsigned_reference_returns_false(self):
+        signed, _ = self.probe(1)
+        self.assertFalse(signed)
+
+    def test_identity_regexp_override(self):
+        override = "^https://example.invalid/.*$"
+        signed, argv = self.probe(0, {"COSIGN_VERIFY_IDENTITY_RE": override})
+        self.assertTrue(signed)
+        self.assertIn(override, argv)
 
 
 class DockerfileTest(unittest.TestCase):

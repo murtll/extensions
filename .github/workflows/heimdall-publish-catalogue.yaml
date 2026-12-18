@@ -52,10 +52,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: install crane
-        uses: imjasonh/setup-crane@v0.5
-      - name: install cosign
-        uses: sigstore/cosign-installer@v3
+      - name: install crane and cosign
+        run: |
+          heimdall/install-tools.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: log in to ghcr.io
+        run: printf '%s' "${GH_TOKEN}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
       - name: validate the publication version
         run: |
           set -euo pipefail
@@ -108,7 +110,6 @@ jobs:
         if: inputs.dry_run != true
         run: |
           set -euo pipefail
-          printf '%s' "${GH_TOKEN}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker buildx build \
             --file heimdall/Dockerfile \
             --platform linux/amd64 \

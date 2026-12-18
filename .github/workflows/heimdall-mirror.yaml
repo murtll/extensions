@@ -24,6 +24,11 @@ name: heimdall-mirror
         description: "Mirror exactly this upstream tag (default: newest tag of the tracked branch)"
         type: string
         default: ""
+  pull_request:
+    paths:
+      - "heimdall/**"
+      - ".github/workflows/heimdall-mirror.yaml"
+      - ".github/workflows/heimdall-publish-catalogue.yaml"
 
 concurrency:
   group: heimdall-mirror-${{ github.ref }}
@@ -63,8 +68,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: install crane
-        uses: imjasonh/setup-crane@v0.5
+      - name: install crane and cosign
+        run: |
+          heimdall/install-tools.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: log in to ghcr.io
         run: printf '%s' "${GH_TOKEN}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
       - name: plan the newest upstream tag
@@ -106,10 +113,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: install crane
-        uses: imjasonh/setup-crane@v0.5
-      - name: install cosign
-        uses: sigstore/cosign-installer@v3
+      - name: install crane and cosign
+        run: |
+          heimdall/install-tools.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: log in to ghcr.io
         run: printf '%s' "${GH_TOKEN}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
       - name: select the upstream tags to mirror
@@ -140,13 +147,18 @@ jobs:
         run: |
           set -euo pipefail
           target_root=$(jq -r '"\(.target_registry)/\(.target_owner)"' heimdall/config.json)
-          while read -r tag; do
-            [ -n "$tag" ] || continue
-            [ -f "heimdall/state/$tag.json" ] || continue
-            jq -r '.images[].target' "heimdall/state/$tag.json"
-          done < "$RUNNER_TEMP/tags.txt" \
-            | jq -R -r --arg root "$target_root" 'sub("^" + $root + "/"; "") | sub(":.*$"; "")' \
+          {
+            # the catalogue image itself is consumed by talosctl as well
+            jq -r '.catalogue_image' heimdall/config.json
+            while read -r tag; do
+              [ -n "$tag" ] || continue
+              [ -f "heimdall/state/$tag.json" ] || continue
+              jq -r '.images[].target' "heimdall/state/$tag.json"
+            done < "$RUNNER_TEMP/tags.txt"
+          } | jq -R -r --arg root "$target_root" \
+            'sub("^" + $root + "/"; "") | sub(":.*$"; "")' \
             | sort -u > "$RUNNER_TEMP/packages.txt"
+          cat "$RUNNER_TEMP/packages.txt"
           {
             echo "### GHCR packages behind the catalogue"
             echo

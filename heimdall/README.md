@@ -29,6 +29,7 @@ mirrors.
 | `state/schema.json`       | JSON schema of a state document                                              |
 | `Dockerfile`              | `FROM scratch` catalogue image; copies the staged files to the tar root       |
 | `mirror.py`               | the CLI below                                                                |
+| `install-tools.sh`        | fetches the pinned `crane` and `cosign` binaries and verifies their checksums |
 | `test_mirror.py`          | offline unit tests                                                           |
 
 ### `config.json`
@@ -103,7 +104,11 @@ to mirror (`missing`). `--latest` prints the newest mirrored upstream tag.
    asserted to equal the source digest afterwards.
 2. `crane export` of the mirror, recording `kmod: true` when the image ships
    `usr/lib/modules` or `lib/modules`. Nothing is filtered by that flag.
-3. `cosign sign --yes <target>@<digest>` when the signature manifest is absent.
+3. `cosign sign --yes <target>@<digest>` when `cosign verify` does not already
+   accept the mirror. cosign v2/v3 store signatures as registry referrers, so the
+   probe is a verify against the GitHub Actions OIDC issuer and the mirror
+   workflow identity; override them with `COSIGN_VERIFY_ISSUER` and
+   `COSIGN_VERIFY_IDENTITY_RE` when signing identity changes.
 
 `sync` rewrites `image-digests` and `descriptions.yaml` together into
 `--out-dir` (default `_out/<upstream_tag>`) and writes

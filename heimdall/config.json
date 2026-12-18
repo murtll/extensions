@@ -10,6 +10,7 @@
   "exclude_tags_regex": "-[0-9]+-g[0-9a-f]+$",
   "backfill_tags": {
     "v1.15.0-heimdall.1": "v1.15.0-beta.1",
-    "v1.15.0-heimdall.2": "v1.15.0-beta.1"
+    "v1.15.0-heimdall.2": "v1.15.0-beta.1",
+    "v1.15.0-edge.20261215": "v1.15.0-beta.1"
   }
 }
