@@ -13,6 +13,8 @@ jobs:
   default:
     runs-on:
       group: pkgs
+    # HeimdallOS: Sidero's pkgs runners do not exist on forks.
+    if: github.repository_owner == 'siderolabs'
     steps:
       - name: gather-system-info
         id: system-info

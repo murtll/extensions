@@ -18,8 +18,9 @@ jobs:
   project-auto-add:
     runs-on:
       group: generic
-    if: github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.user.login
-      != 'renovate[bot]'
+    # HeimdallOS: the GitHub App that drives Sidero's project board is not installed on forks.
+    if: github.repository_owner == 'siderolabs' && github.event.pull_request.user.login
+      != 'dependabot[bot]' && github.event.pull_request.user.login != 'renovate[bot]'
     steps:
       - name: generate token
         id: app-token

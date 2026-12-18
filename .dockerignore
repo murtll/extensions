@@ -8,3 +8,8 @@
 !MAINTAINERS.md
 !README.md
 !pkg.yaml
+
+# HeimdallOS catalogue staging directory rendered by heimdall/mirror.py render
+!_out
+!_out/catalogue
+!_out/catalogue/**

@@ -27,8 +27,9 @@ jobs:
       pull-requests: read
     runs-on:
       group: pkgs
-    if: (!startsWith(github.head_ref, 'renovate/') && !startsWith(github.head_ref,
-      'dependabot/'))
+    # HeimdallOS: Sidero's pkgs runners and release automation do not exist on forks.
+    if: github.repository_owner == 'siderolabs' && (!startsWith(github.head_ref,
+      'renovate/') && !startsWith(github.head_ref, 'dependabot/'))
     outputs:
       labels: ${{ steps.retrieve-pr-labels.outputs.result }}
     steps:

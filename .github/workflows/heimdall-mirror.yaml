@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The HeimdallOS Authors.
+#
+# Daily reconciliation of the HeimdallOS extension mirror. `mirror.py sync` copies
+# every image of one upstream catalogue tag into ghcr.io/<target_owner>/<repo>,
+# signs it, and records heimdall/state/<upstream_tag>.json. State changes are
+# proposed as a pull request.
+name: heimdall-mirror
+
+"on":
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Plan only: no registry mutation and no state commit"
+        type: boolean
+        default: false
+      backfill:
+        description: "Also mirror the upstream tags listed in config.json backfill_tags"
+        type: boolean
+        default: false
+      upstream_tag:
+        description: "Mirror exactly this upstream tag (default: newest tag of the tracked branch)"
+        type: string
+        default: ""
+
+concurrency:
+  group: heimdall-mirror-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: run unit tests
+        run: python3 -m unittest discover -v -s heimdall
+
+  dry-run:
+    name: dry run
+    if: github.event_name == 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install crane
+        uses: imjasonh/setup-crane@v0.5
+      - name: log in to ghcr.io
+        run: printf '%s' "${GH_TOKEN}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: plan the newest upstream tag
+        run: |
+          set -euo pipefail
+          python3 heimdall/mirror.py discover --json > "$RUNNER_TEMP/discover.json"
+          cat "$RUNNER_TEMP/discover.json"
+          tag=$(jq -r '.latest' "$RUNNER_TEMP/discover.json")
+          python3 heimdall/mirror.py sync --upstream-tag "$tag" --dry-run --out-dir "$RUNNER_TEMP/out"
+      - name: render every mirrored tag
+        run: |
+          set -euo pipefail
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            python3 heimdall/mirror.py render \
+              --upstream-tag "$tag" \
+              --out "$RUNNER_TEMP/catalogue/$tag"
+            printf '%s\n' "$tag"
+          done < <(jq -r '.tracked[]' "$RUNNER_TEMP/discover.json")
+
+  mirror:
+    name: mirror
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install crane
+        uses: imjasonh/setup-crane@v0.5
+      - name: install cosign
+        uses: sigstore/cosign-installer@v3
+      - name: log in to ghcr.io
+        run: printf '%s' "${GH_TOKEN}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: select the upstream tags to mirror
+        run: |
+          set -euo pipefail
+          python3 heimdall/mirror.py discover --json > "$RUNNER_TEMP/discover.json"
+          cat "$RUNNER_TEMP/discover.json"
+          : > "$RUNNER_TEMP/tags.txt"
+          if [ -n "${{ inputs.upstream_tag }}" ]; then
+            printf '%s\n' "${{ inputs.upstream_tag }}" >> "$RUNNER_TEMP/tags.txt"
+          else
+            jq -r '.latest' "$RUNNER_TEMP/discover.json" >> "$RUNNER_TEMP/tags.txt"
+            if [ "${{ inputs.backfill }}" = "true" ]; then
+              jq -r '.backfill[]' "$RUNNER_TEMP/discover.json" >> "$RUNNER_TEMP/tags.txt"
+            fi
+          fi
+          sort -u "$RUNNER_TEMP/tags.txt" -o "$RUNNER_TEMP/tags.txt"
+          echo "tags to mirror:" && cat "$RUNNER_TEMP/tags.txt"
+      - name: mirror the catalogues
+        run: |
+          set -euo pipefail
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            python3 heimdall/mirror.py sync --upstream-tag "$tag" ${DRY_RUN:+--dry-run}
+          done < "$RUNNER_TEMP/tags.txt"
+      - name: report registry package visibility
+        if: always()
+        run: |
+          set -euo pipefail
+          target_root=$(jq -r '"\(.target_registry)/\(.target_owner)"' heimdall/config.json)
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            [ -f "heimdall/state/$tag.json" ] || continue
+            jq -r '.images[].target' "heimdall/state/$tag.json"
+          done < "$RUNNER_TEMP/tags.txt" \
+            | jq -R -r --arg root "$target_root" 'sub("^" + $root + "/"; "") | sub(":.*$"; "")' \
+            | sort -u > "$RUNNER_TEMP/packages.txt"
+          {
+            echo "### GHCR packages behind the catalogue"
+            echo
+            echo "Every package below must be public, otherwise talosctl cannot pull it without credentials."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          while read -r package; do
+            [ -n "$package" ] || continue
+            if [ "$DRY_RUN" = "1" ]; then
+              echo "::notice::dry run: ghcr package $package must be public"
+              echo "- \`$package\`: not changed (dry run)" >> "$GITHUB_STEP_SUMMARY"
+            elif gh api --method PATCH "/user/packages/container/$package/visibility" \
+              -f visibility=public >/dev/null 2>&1; then
+              echo "- \`$package\`: public" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::notice::ghcr package $package must be flipped to public by hand: gh api --method PATCH /user/packages/container/$package/visibility -f visibility=public"
+              echo "- \`$package\`: **needs \`public\` visibility**; run \`gh api --method PATCH /user/packages/container/$package/visibility -f visibility=public\`" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done < "$RUNNER_TEMP/packages.txt"
+      - name: detect state changes
+        id: changes
+        run: |
+          if [ -n "$(git status --porcelain heimdall/state)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git status --porcelain heimdall/state
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: open a pull request with the new state
+        if: steps.changes.outputs.changed == 'true' && inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          branch="heimdall-mirror/$(date -u +%Y%m%dT%H%M%SZ)"
+          title="chore(heimdall): mirror upstream extensions $(date -u +%Y-%m-%d)"
+          git config user.name "heimdall-mirror"
+          git config user.email "heimdall-mirror@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add heimdall/state
+          git commit -s -m "$title"
+          git push origin "$branch"
+          gh pr create --title "$title" --head "$branch" --body "$(git diff --stat "origin/${{ github.event.repository.default_branch }}...$branch" | tail -n 20)"
+          if ! gh pr merge --auto --squash "$branch"; then
+            echo "::notice::auto-merge is unavailable (branch protection or token permissions); merge the pull request by hand"
+          fi

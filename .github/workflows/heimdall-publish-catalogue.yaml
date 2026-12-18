@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The HeimdallOS Authors.
+#
+# Builds the catalogue image talosctl reads for `talosctl image talos-bundle`:
+# a linux/amd64 scratch image whose tar root carries image-digests and
+# descriptions.yaml rendered from the mirrored state of one upstream tag.
+name: heimdall-publish-catalogue
+
+"on":
+  workflow_dispatch:
+    inputs:
+      publish_version:
+        description: "HeimdallOS publication version, e.g. v1.15.0-heimdall.3"
+        required: true
+        type: string
+      upstream_tag:
+        description: "Upstream catalogue tag to render (default: newest mirrored tag)"
+        required: false
+        type: string
+        default: ""
+      required_refs_b64:
+        description: "Base64 of newline-separated <ref>@sha256:<hex> entries that must be published"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Render and build without pushing or signing"
+        type: boolean
+        default: false
+
+concurrency:
+  group: heimdall-publish-catalogue-${{ inputs.publish_version }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install crane
+        uses: imjasonh/setup-crane@v0.5
+      - name: install cosign
+        uses: sigstore/cosign-installer@v3
+      - name: validate the publication version
+        run: |
+          set -euo pipefail
+          version="${{ inputs.publish_version }}"
+          if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-heimdall\.[0-9]+$'; then
+            echo "::error::publish_version must look like v1.15.0-heimdall.3, got '$version'"
+            exit 1
+          fi
+      - name: resolve the upstream tag
+        id: upstream
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.upstream_tag }}"
+          if [ -z "$tag" ]; then
+            tag=$(python3 heimdall/mirror.py discover --latest)
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "rendering upstream tag $tag"
+      - name: decode the required references
+        id: required
+        run: |
+          set -euo pipefail
+          payload='${{ inputs.required_refs_b64 }}'
+          if [ -z "$payload" ]; then
+            echo "file=" >> "$GITHUB_OUTPUT"
+            echo "no required references"
+            exit 0
+          fi
+          printf '%s' "$payload" | base64 -d > "$RUNNER_TEMP/required-refs.txt"
+          cat "$RUNNER_TEMP/required-refs.txt"
+          echo "file=$RUNNER_TEMP/required-refs.txt" >> "$GITHUB_OUTPUT"
+      - name: render the catalogue
+        id: render
+        run: |
+          set -euo pipefail
+          image=$(jq -r '"\(.target_registry)/\(.target_owner)/\(.catalogue_image)"' heimdall/config.json)
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          args=(render --upstream-tag "${{ steps.upstream.outputs.tag }}" --out _out/catalogue)
+          if [ -n "${{ steps.required.outputs.file }}" ]; then
+            args+=(--required-refs-file "${{ steps.required.outputs.file }}")
+          fi
+          python3 heimdall/mirror.py "${args[@]}"
+          wc -l < _out/catalogue/image-digests
+      - name: setup buildx
+        uses: docker/setup-buildx-action@v3
+      - name: build and push the catalogue image
+        if: inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          printf '%s' "${GH_TOKEN}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx build \
+            --file heimdall/Dockerfile \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg STAGE_DIR=_out/catalogue \
+            --tag "${{ steps.render.outputs.image }}:${{ inputs.publish_version }}" \
+            --push \
+            --metadata-file "$RUNNER_TEMP/build.json" \
+            .
+          jq -r '."containerimage.digest"' "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/digest.txt"
+          cat "$RUNNER_TEMP/digest.txt"
+      - name: build the catalogue image without pushing
+        if: inputs.dry_run == true
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --file heimdall/Dockerfile \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg STAGE_DIR=_out/catalogue \
+            --tag "${{ steps.render.outputs.image }}:${{ inputs.publish_version }}" \
+            --output "type=local,dest=$RUNNER_TEMP/rootfs" \
+            .
+      - name: sign and verify
+        if: inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          reference="${{ steps.render.outputs.image }}@$(cat "$RUNNER_TEMP/digest.txt")"
+          cosign sign --yes "$reference"
+          cosign verify "$reference" \
+            --certificate-identity-regexp "^https://github.com/${{ github.repository }}/.github/workflows/heimdall-publish-catalogue.yaml@.*" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+      - name: verify the published tar entries
+        if: inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          rootfs="$RUNNER_TEMP/published"
+          mkdir -p "$rootfs"
+          crane export "${{ steps.render.outputs.image }}@$(cat "$RUNNER_TEMP/digest.txt")" - | tar -x -C "$rootfs"
+          test -f "$rootfs/image-digests"
+          test -f "$rootfs/descriptions.yaml"
+          python3 - "$rootfs" <<'PY'
+          import pathlib
+          import sys
+
+          sys.path.insert(0, "heimdall")
+          import mirror
+
+          root = pathlib.Path(sys.argv[1])
+          references = mirror.parse_image_digests((root / mirror.IMAGE_DIGESTS).read_text(encoding="utf-8"))
+          mirror.verify_catalogue(references, (root / mirror.DESCRIPTIONS).read_text(encoding="utf-8"))
+          print(f"published {len(references)} extensions with matching descriptions")
+          PY
+      - name: summarise
+        run: |
+          {
+            echo "### Catalogue ${{ inputs.publish_version }}"
+            echo
+            echo "- image: \`${{ steps.render.outputs.image }}:${{ inputs.publish_version }}\`"
+            echo "- upstream tag: \`${{ steps.upstream.outputs.tag }}\`"
+            if [ -f "$RUNNER_TEMP/digest.txt" ]; then
+              echo "- digest: \`$(cat "$RUNNER_TEMP/digest.txt")\` (signed, verified)"
+            else
+              echo "- dry run: nothing pushed or signed"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

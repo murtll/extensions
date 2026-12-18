@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/murtll/extensions/heimdall/state/schema.json",
+  "title": "HeimdallOS extension mirror state",
+  "description": "One file per mirrored upstream catalogue tag: heimdall/state/<upstream_tag>.json, written by `mirror.py sync`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "upstream_tag",
+    "catalogue",
+    "pkgs",
+    "generated_at",
+    "images"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "upstream_tag": {
+      "type": "string",
+      "description": "Upstream siderolabs/extensions catalogue tag this state was mirrored from."
+    },
+    "catalogue": {
+      "type": "string",
+      "description": "Upstream catalogue image reference, e.g. ghcr.io/siderolabs/extensions:v1.15.0-beta.1."
+    },
+    "pkgs": {
+      "type": "string",
+      "description": "Upstream pkgs version the catalogue was built against (config.json expected_pkgs)."
+    },
+    "generated_at": {
+      "type": "string",
+      "description": "RFC 3339 UTC timestamp of the last content change."
+    },
+    "images": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "source",
+          "target",
+          "digest",
+          "author",
+          "description",
+          "kmod"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Extension name, i.e. the repository basename."
+          },
+          "source": {
+            "type": "string",
+            "description": "<upstream repo>:<tag>@<digest> exactly as listed in the upstream image-digests."
+          },
+          "target": {
+            "type": "string",
+            "description": "Mirror reference <target repository>:<same tag>@<same digest>."
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "author": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "kmod": {
+            "type": "boolean",
+            "description": "True when the image carries usr/lib/modules or lib/modules."
+          }
+        }
+      }
+    }
+  }
+}

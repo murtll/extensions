@@ -12,6 +12,8 @@ jobs:
   action:
     runs-on:
       - ubuntu-latest
+    # HeimdallOS: upstream issue hygiene only.
+    if: github.repository_owner == 'siderolabs'
     steps:
       - name: Lock old issues
         uses: dessant/lock-threads@89ae32b08ed1a541efecbab17912962a5e38981c # version: v6.0.2

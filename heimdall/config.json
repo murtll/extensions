@@ -1,0 +1,15 @@
+{
+  "upstream_repo": "siderolabs/extensions",
+  "upstream_branch": "release-1.15",
+  "expected_pkgs": "v1.15.0",
+  "catalogue_image": "extensions",
+  "source_registry": "ghcr.io",
+  "source_owner": "siderolabs",
+  "target_registry": "ghcr.io",
+  "target_owner": "murtll",
+  "exclude_tags_regex": "-[0-9]+-g[0-9a-f]+$",
+  "backfill_tags": {
+    "v1.15.0-heimdall.1": "v1.15.0-beta.1",
+    "v1.15.0-heimdall.2": "v1.15.0-beta.1"
+  }
+}

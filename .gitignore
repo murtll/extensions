@@ -7,3 +7,4 @@ _out
 *.override.md
 internal/extensions/image-digests
 internal/extensions/descriptions.yaml
+__pycache__/
