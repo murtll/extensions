@@ -92,6 +92,20 @@ jobs:
           printf '%s' "$payload" | base64 -d > "$RUNNER_TEMP/required-refs.txt"
           cat "$RUNNER_TEMP/required-refs.txt"
           echo "file=$RUNNER_TEMP/required-refs.txt" >> "$GITHUB_OUTPUT"
+      - name: mirror the upstream tag
+        run: |
+          set -euo pipefail
+          tag="${{ steps.upstream.outputs.tag }}"
+          if [ "${{ inputs.dry_run }}" != "true" ]; then
+            python3 heimdall/mirror.py sync --upstream-tag "$tag"
+            exit 0
+          fi
+          # a dry run never mutates the registry, so it needs the state a mirror run recorded
+          if [ ! -f "heimdall/state/$tag.json" ]; then
+            echo "::error::no mirrored state for $tag; run the heimdall-mirror workflow before publishing"
+            exit 1
+          fi
+          python3 heimdall/mirror.py sync --upstream-tag "$tag" --dry-run
       - name: render the catalogue
         id: render
         run: |

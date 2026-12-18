@@ -137,7 +137,7 @@ All commands fail closed with exit code 2 and a message on stderr.
 | workflow                         | purpose                                                                       |
 | -------------------------------- | ----------------------------------------------------------------------------- |
 | `.github/workflows/heimdall-mirror.yaml` | daily mirror, opens a PR on state changes, reports new packages needing public visibility |
-| `.github/workflows/heimdall-publish-catalogue.yaml` | renders a catalogue for a publication version, builds and signs the image |
+| `.github/workflows/heimdall-publish-catalogue.yaml` | mirrors the upstream tag, renders a catalogue for a publication version, builds and signs the image |
 
 Testing:
 
