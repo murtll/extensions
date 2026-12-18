@@ -300,6 +300,11 @@ class DescriptionsTest(unittest.TestCase):
         self.assertEqual(entries[AMD_UCODE]["description"], AMD_UCODE_DESCRIPTION)
         self.assertEqual(entries[ISCSI_TOOLS]["description"], "iSCSI tools: initiator and target")
 
+    def test_literal_block_keeps_the_trailing_newline(self):
+        # what `yq` emits for a single-line `description: |` template field
+        text = f"{AMD_UCODE}:\n  author: Gluo NV\n  description: |\n    single line\n"
+        self.assertEqual(mirror.parse_descriptions(text)[AMD_UCODE]["description"], "single line\n")
+
     def test_parse_block_scalar_chomping_and_folding(self):
         text = (
             f"{AMD_UCODE}:\n"
