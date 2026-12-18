@@ -112,7 +112,11 @@ changes, so a daily run is a no-op.
 
 `render` merges the state of `--upstream-tag` with `custom.json`, asserts every
 line of `--required-refs-file` is present, and writes the staging directory
-consumed by the `Dockerfile` (default `_out/catalogue`).
+consumed by the `Dockerfile` (default `_out/catalogue`). A required reference
+matches on repository basename, tag and digest, not on the literal string: a
+recipe built against `ghcr.io/siderolabs/...` is satisfied by the mirrored
+`ghcr.io/murtll/...` reference of the same digest, and `render` prints a notice
+naming the rewrite. Only a missing digest or a missing name/tag pair fails.
 
 `sync-catalog` moves the extension names an existing `image-builder`
 `recipe/catalog/catalog.yaml` already lists onto the mirrored digests:

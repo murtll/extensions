@@ -418,9 +418,32 @@ def parse_required_refs(text: str) -> list[str]:
 
 
 def check_required_refs(refs: Sequence[str], required: Sequence[str]) -> None:
-    """Fail closed unless every required reference is published by this catalogue."""
-    published = set(refs)
-    missing = [ref for ref in required if ref not in published]
+    """Fail closed unless every required image is published, allowing a host/owner rewrite.
+
+    A recipe built against `ghcr.io/siderolabs/...` names upstream references, while
+    this catalogue publishes the same digest under `ghcr.io/<target_owner>/...`, so a
+    requirement matches on repository basename, tag and digest rather than on the
+    literal string.
+    """
+    published = {reference: _split_ref(reference) for reference in refs}
+    missing = []
+    for reference in required:
+        if reference in published:
+            continue
+        repository, tag, digest = _split_ref(reference)
+        name = repo_name(repository)
+        match = next(
+            (
+                candidate
+                for candidate, (candidate_repo, candidate_tag, candidate_digest) in published.items()
+                if repo_name(candidate_repo) == name and candidate_tag == tag and candidate_digest == digest
+            ),
+            None,
+        )
+        if match is None:
+            missing.append(reference)
+            continue
+        print(f"notice: required {reference} is published as {match}", file=sys.stderr)
     if missing:
         raise MirrorError("catalogue is missing required references: " + ", ".join(missing))
 

@@ -511,6 +511,54 @@ class RenderTest(TempDirTest):
         )
         self.assertEqual(exit_code, 0)
 
+    def test_render_accepts_required_refs_rewritten_to_the_mirror(self):
+        self.write_state(self.state_images())
+        required = self.tmp / "required.txt"
+        # an imager built against the recipe module names the upstream reference
+        required.write_text(f"ghcr.io/siderolabs/iscsi-tools:v0.2.0@{digest('b')}\n", encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            exit_code = mirror.main(
+                [
+                    "render",
+                    "--state-dir",
+                    str(self.tmp),
+                    "--out",
+                    str(self.tmp / "stage"),
+                    "--upstream-tag",
+                    UPSTREAM_TAG,
+                    "--required-refs-file",
+                    str(required),
+                ],
+                tools=FakeTools(),
+                fetcher=FakeFetcher(MAKEFILE, [UPSTREAM_TAG]),
+            )
+        self.assertEqual(exit_code, 0)
+        self.assertIn("notice: required ghcr.io/siderolabs/iscsi-tools:v0.2.0", stderr.getvalue())
+        self.assertIn(f"ghcr.io/murtll/iscsi-tools:v0.2.0@{digest('b')}", stderr.getvalue())
+
+    def test_render_rejects_required_refs_with_another_digest(self):
+        self.write_state(self.state_images())
+        required = self.tmp / "required.txt"
+        required.write_text(f"ghcr.io/siderolabs/iscsi-tools:v0.2.0@{digest('0')}\n", encoding="utf-8")
+        exit_code = mirror.main(
+            [
+                "render",
+                "--state-dir",
+                str(self.tmp),
+                "--out",
+                str(self.tmp / "stage"),
+                "--upstream-tag",
+                UPSTREAM_TAG,
+                "--required-refs-file",
+                str(required),
+            ],
+            tools=FakeTools(),
+            fetcher=FakeFetcher(MAKEFILE, [UPSTREAM_TAG]),
+        )
+        self.assertEqual(exit_code, 2)
+        self.assertFalse((self.tmp / "stage" / mirror.IMAGE_DIGESTS).exists())
+
     def test_render_rejects_missing_required_refs(self):
         self.write_state(self.state_images())
         required = self.tmp / "required.txt"
