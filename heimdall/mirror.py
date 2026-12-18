@@ -418,27 +418,32 @@ def parse_required_refs(text: str) -> list[str]:
 
 
 def check_required_refs(refs: Sequence[str], required: Sequence[str]) -> None:
-    """Fail closed unless every required image is published, allowing a host/owner rewrite.
+    """Fail closed unless every required digest is published, allowing host and repo rewrites.
 
-    A recipe built against `ghcr.io/siderolabs/...` names upstream references, while
-    this catalogue publishes the same digest under `ghcr.io/<target_owner>/...`, so a
-    requirement matches on repository basename, tag and digest rather than on the
-    literal string.
+    A recipe built against `image-builder/recipe` names `ghcr.io/siderolabs/...`
+    references, while this catalogue publishes the same digest under
+    `ghcr.io/<target_owner>/...`; a custom extension may point anywhere. Content
+    addressing is what actually has to hold, so a requirement matches on its
+    digest and a differing reference only produces a notice.
     """
     published = {reference: _split_ref(reference) for reference in refs}
+    by_digest: dict[str, str] = {}
+    for reference, (_repository, _tag, digest) in published.items():
+        by_digest.setdefault(digest, reference)
     missing = []
     for reference in required:
         if reference in published:
             continue
         repository, tag, digest = _split_ref(reference)
-        name = repo_name(repository)
         match = next(
             (
                 candidate
-                for candidate, (candidate_repo, candidate_tag, candidate_digest) in published.items()
-                if repo_name(candidate_repo) == name and candidate_tag == tag and candidate_digest == digest
+                for candidate, (_repo, candidate_tag, candidate_digest) in published.items()
+                if candidate_digest == digest
+                and repo_name(_repo) == repo_name(repository)
+                and candidate_tag == tag
             ),
-            None,
+            by_digest.get(digest),
         )
         if match is None:
             missing.append(reference)

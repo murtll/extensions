@@ -537,6 +537,30 @@ class RenderTest(TempDirTest):
         self.assertIn("notice: required ghcr.io/siderolabs/iscsi-tools:v0.2.0", stderr.getvalue())
         self.assertIn(f"ghcr.io/murtll/iscsi-tools:v0.2.0@{digest('b')}", stderr.getvalue())
 
+    def test_render_accepts_a_required_digest_under_another_tag(self):
+        self.write_state(self.state_images())
+        required = self.tmp / "required.txt"
+        required.write_text(f"ghcr.io/siderolabs/iscsi-tools:v9.9.9@{digest('b')}\n", encoding="utf-8")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            exit_code = mirror.main(
+                [
+                    "render",
+                    "--state-dir",
+                    str(self.tmp),
+                    "--out",
+                    str(self.tmp / "stage"),
+                    "--upstream-tag",
+                    UPSTREAM_TAG,
+                    "--required-refs-file",
+                    str(required),
+                ],
+                tools=FakeTools(),
+                fetcher=FakeFetcher(MAKEFILE, [UPSTREAM_TAG]),
+            )
+        self.assertEqual(exit_code, 0)
+        self.assertIn("notice: required ghcr.io/siderolabs/iscsi-tools:v9.9.9", stderr.getvalue())
+
     def test_render_rejects_required_refs_with_another_digest(self):
         self.write_state(self.state_images())
         required = self.tmp / "required.txt"

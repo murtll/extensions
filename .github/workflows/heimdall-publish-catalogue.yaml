@@ -60,8 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ inputs.publish_version }}"
-          if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-heimdall\.[0-9]+$'; then
-            echo "::error::publish_version must look like v1.15.0-heimdall.3, got '$version'"
+          if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::publish_version must look like v1.15.0, v1.15.0-heimdall.3 or v1.15.0-edge.1, got '$version'"
             exit 1
           fi
       - name: resolve the upstream tag
@@ -69,6 +69,9 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ inputs.upstream_tag }}"
+          if [ -z "$tag" ]; then
+            tag=$(jq -r --arg version "${{ inputs.publish_version }}" '.backfill_tags[$version] // ""' heimdall/config.json)
+          fi
           if [ -z "$tag" ]; then
             tag=$(python3 heimdall/mirror.py discover --latest)
           fi
